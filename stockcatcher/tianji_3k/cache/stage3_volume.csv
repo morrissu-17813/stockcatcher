@@ -1,1 +1,2 @@
-﻿
+﻿checks,first_fail,latest_date,pass,symbol,unknown,vma5_lots,volume_lots,volume_ratio,yesterday_volume_lots
+"{'vma5_ge_1000': True, 'today_gt_yesterday': False, 'volume_ratio_ge_1_5': True}",today_gt_yesterday,2026-11-23T00:00:00.000,False,6925,False,5561.927,8773.259,1.5773775887385795,12827.426

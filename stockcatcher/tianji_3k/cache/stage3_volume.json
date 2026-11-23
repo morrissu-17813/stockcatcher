@@ -1,1 +1,18 @@
-[]
+[
+  {
+    "symbol": "6925",
+    "pass": false,
+    "unknown": false,
+    "latest_date": "2026-11-23T00:00:00.000",
+    "volume_lots": 8773.259,
+    "yesterday_volume_lots": 12827.426,
+    "vma5_lots": 5561.927,
+    "volume_ratio": 1.5773775887385795,
+    "checks": {
+      "vma5_ge_1000": true,
+      "today_gt_yesterday": false,
+      "volume_ratio_ge_1_5": true
+    },
+    "first_fail": "today_gt_yesterday"
+  }
+]
