@@ -40,8 +40,8 @@ FUBON_RANK_HEADERS = {
     "Referer": "https://warrants.fbs.com.tw/want/wRank.aspx",
 }
 KLINE_TIMEFRAME_MINUTES = 5
-KLINE_VOLUME_MULTIPLIER = 1.2
-OPENING_KLINE_VOLUME_MULTIPLIER = 1.2
+KLINE_VOLUME_MULTIPLIER = 2.5
+OPENING_KLINE_VOLUME_MULTIPLIER = 2.5
 KLINE_MIN_VOLUME_HISTORY = 5
 WARRANT_VOLUME_GROWTH_PERCENT = 20.0
 WARRANT_VOLUME_GROWTH_MINIMUM = 500
@@ -51,15 +51,21 @@ INSIDER_SIGNAL_CACHE_SECONDS = 3600
 TDCC_SIGNAL_CACHE_SECONDS = 21600
 TDCC_UNAVAILABLE_CACHE_SECONDS = 300
 TDCC_MAX_REPORT_AGE_DAYS = 14
-EFFECTIVE_3K_MIN_VOLUME_RATIO = 1.2
+EFFECTIVE_3K_MIN_VOLUME_RATIO = 2.5
 SAME_TIME_VOLUME_LOOKBACK_DAYS = 5
-SAME_TIME_VOLUME_RATIO_THRESHOLD = 1.5
+SAME_TIME_VOLUME_RATIO_THRESHOLD = 1.3
+AA_K3_VOLUME_RATIO_THRESHOLD = 4.0
+AA_SAME_TIME_VOLUME_RATIO_THRESHOLD = 2.0
 MIS_ROLLING_WINDOW_SECONDS = 60
 MIS_MAX_WINDOW_SECONDS = 75
 MIS_MIN_SURGE_AMOUNT = 2_000_000
 WARRANT_POOL_SNAPSHOT_FILE = os.path.join(
     os.path.dirname(__file__), "warrant_hot_pool_snapshot.json"
 )
+# Keyed by (symbol, current trade date).  Previous-session 5-minute OHLCV never
+# changes during the current session, so it is safe to fetch once and reuse.
+PREVIOUS_SESSION_5M_CACHE: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
+PREVIOUS_SESSION_5M_CACHE_LOCK = Lock()
 
 
 def request_get(url: str, **kwargs):
@@ -188,6 +194,81 @@ def detect_effective_3k_breakout(
     }
 
 
+def fetch_previous_session_5m_bars(
+    symbol: str,
+    current_trade_date: Any,
+    diagnostics: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch and cache the final 20 completed 5-minute bars of the prior session.
+
+    The intraday endpoint normally starts at today's open.  Pulling this small
+    historical seed lets the 5-minute MA20 be valid as soon as today's third
+    completed bar is available, without repeatedly calling a historical API.
+    """
+    cache_key = (symbol, current_trade_date.isoformat())
+    with PREVIOUS_SESSION_5M_CACHE_LOCK:
+        cached = PREVIOUS_SESSION_5M_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    start_date = current_trade_date - timedelta(days=10)
+    end_date = current_trade_date - timedelta(days=1)
+    try:
+        response = request_get(
+            f"https://api.fugle.tw/marketdata/v1.0/stock/historical/candles/{symbol}",
+            headers={"X-API-KEY": FUGLE_API_KEY},
+            params={
+                "timeframe": str(KLINE_TIMEFRAME_MINUTES),
+                "from": start_date.isoformat(),
+                "to": end_date.isoformat(),
+                "fields": "open,high,low,close,volume",
+                "sort": "asc",
+            },
+            timeout=10,
+        )
+        payload = response.json()
+        raw_bars = payload.get("data", payload.get("candles", []))
+        if not isinstance(raw_bars, list):
+            raise ValueError("invalid historical 5-minute candle payload")
+
+        parsed: List[Dict[str, Any]] = []
+        for raw_bar in raw_bars:
+            try:
+                bar = dict(raw_bar)
+                bar["date"] = pd.to_datetime(bar["date"], utc=True)
+                for field in ("high", "low", "close", "volume"):
+                    bar[field] = float(bar[field])
+                if bar["date"].tz_convert("Asia/Taipei").date() < current_trade_date:
+                    parsed.append(bar)
+            except (KeyError, TypeError, ValueError):
+                continue
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        if diagnostics is not None:
+            diagnostics["previous_session_unavailable"] = 1
+        print(f"[跨日MA20] {symbol} 前一交易日5分K取得失敗: {exc}", flush=True)
+        return []
+
+    parsed.sort(key=lambda bar: bar["date"])
+    if not parsed:
+        if diagnostics is not None:
+            diagnostics["previous_session_unavailable"] = 1
+        return []
+
+    previous_session_date = max(
+        bar["date"].tz_convert("Asia/Taipei").date() for bar in parsed
+    )
+    previous_session_bars = [
+        bar for bar in parsed
+        if bar["date"].tz_convert("Asia/Taipei").date() == previous_session_date
+    ][-20:]
+    if len(previous_session_bars) < 20 and diagnostics is not None:
+        diagnostics["previous_session_insufficient"] = 1
+
+    with PREVIOUS_SESSION_5M_CACHE_LOCK:
+        PREVIOUS_SESSION_5M_CACHE[cache_key] = previous_session_bars
+    return previous_session_bars
+
+
 def fetch_effective_3k_breakout(
     symbol: str,
     volume_multiplier: float = KLINE_VOLUME_MULTIPLIER,
@@ -228,17 +309,32 @@ def fetch_effective_3k_breakout(
             continue
 
     completed_bars.sort(key=lambda bar: bar["date"])
+    current_trade_date = get_taipei_now().date()
+    today_completed_bars = [
+        bar for bar in completed_bars
+        if bar["date"].tz_convert("Asia/Taipei").date() == current_trade_date
+    ]
+    # Before the current session itself has 21 completed bars, seed MA20 with
+    # the previous session's final 20 bars.  K1/K2/K3 remain today's bars.
+    if len(today_completed_bars) < 21:
+        previous_session_bars = fetch_previous_session_5m_bars(
+            symbol, current_trade_date, diagnostics=diagnostics
+        )
+        completed_bars = previous_session_bars + today_completed_bars
+        ma20_source = "previous_session_plus_today"
+    else:
+        completed_bars = today_completed_bars
+        ma20_source = "today_only"
     signal = detect_effective_3k_breakout(
         completed_bars,
         volume_multiplier,
         diagnostics=diagnostics,
     )
     if signal is not None:
-        current_trade_date = get_taipei_now().date()
+        signal["ma20_source"] = ma20_source
         signal["completed_day_volume"] = sum(
             float(bar["volume"])
-            for bar in completed_bars
-            if bar["date"].tz_convert("Asia/Taipei").date() == current_trade_date
+            for bar in today_completed_bars
         )
     return signal
 
@@ -1127,7 +1223,7 @@ class TechnicalSignalEngine:
     ) -> Dict[str, Any]:
         """
         累積式觸發優先級：
-        - Tier 1 (基礎): 技術分數達標 + 日線多頭型態優 -> 發送；同時段量比作為通知旗標
+        - Tier 1 (基礎): 技術分數達標 + 日線多頭型態 + 5日同時段量比達標 -> 發送
         - Tier 2 (進階): Tier1 + 內部人買超存在 -> 直接發送
         - Tier 3 (終極): Tier2 + insider 連買(3天+) + TDCC 400張以上戶持股比例上升 -> 發送
         """
@@ -1168,7 +1264,6 @@ class TechnicalSignalEngine:
         rsi14 = float(snapshot.get("rsi14", 0.0))
         macd_hist = float(snapshot.get("macd_hist", 0.0))
 
-        # Same-time volume is an informational flag, not a notification gate.
         same_time_volume_flag = (
             same_time_volume_available and volume_ratio >= min_volume_ratio
         )
@@ -1179,7 +1274,7 @@ class TechnicalSignalEngine:
             is_3k_breakout or is_5k_breakout or
             (rsi14 > 50 and macd_hist > 0)
         )
-        tier1_base = score_threshold and daily_bullish
+        tier1_base = score_threshold and daily_bullish and same_time_volume_flag
         three_k_confirmed = effective_3k is not None
         if three_k_confirmed:
             tier1_base = tier1_base and bool(effective_3k)
@@ -2393,7 +2488,11 @@ class WarrantTelegramAlertRunner:
                 continue
 
             warrant_info = self.warrant_pool_metadata.get(symbol, {})
-            warrant_grade = "AA" if warrant_info.get("is_warrant_volume_accelerating") else "A"
+            is_aa_strength = (
+                float(effective_3k.get("volume_ratio", 0.0)) >= AA_K3_VOLUME_RATIO_THRESHOLD
+                and float(snapshot.get("volume_ratio", 0.0)) >= AA_SAME_TIME_VOLUME_RATIO_THRESHOLD
+            )
+            warrant_grade = "AA" if is_aa_strength else "A"
             alert_stock = {
                 **warrant_info,
                 "name": str(hit.get("name") or snapshot.get("name") or symbol).strip(),
